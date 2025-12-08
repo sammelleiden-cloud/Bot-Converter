@@ -1,0 +1,395 @@
+# bot.py (aktualisiert: Währungsumrechnung, Duplicate suppression, Cardmarket integration)
+import asyncio
+import json
+import logging
+import os
+import time
+from datetime import datetime, timedelta
+from urllib.parse import quote_plus
+
+import requests
+from bs4 import BeautifulSoup
+from discord import Intents, app_commands
+from discord.ext import commands, tasks
+from requests_oauthlib import OAuth1Session
+from dotenv import load_dotenv
+
+# ---- config / env ----
+load_dotenv()
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")  # dein Discord Bot Token
+GUILD_ID = int(os.getenv("GUILD_ID", "0"))  # optional für guild-specific slash cmds
+ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0"))  # Kanal für Alarme
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 300))  # Sekunden, Standard 300s = 5min
+
+# Cardmarket OAuth placeholders (setze deine Werte in .env falls du sie hast)
+CM_APP_TOKEN = os.getenv("CM_APP_TOKEN")
+CM_APP_SECRET = os.getenv("CM_APP_SECRET")
+CM_ACCESS_TOKEN = os.getenv("CM_ACCESS_TOKEN")
+CM_ACCESS_SECRET = os.getenv("CM_ACCESS_SECRET")
+
+DATA_FILE = "watches.json"
+SEEN_FILE = "seen.json"
+EXCHANGE_CACHE_FILE = "exchange_cache.json"
+
+# Duplicate suppression window (Stunden) - gleiche URL wird innerhalb dieses Fensters nicht erneut alarmiert
+SEEN_TTL_HOURS = int(os.getenv("SEEN_TTL_HOURS", "24"))
+
+# Exchange rate cache TTL (Sekunden)
+EXCHANGE_TTL = int(os.getenv("EXCHANGE_TTL", "3600"))  # 1 Stunde
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("pricebot")
+
+# ---- persistent helpers ----
+def load_json_safe(path, default):
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        logger.exception("Fehler beim Lesen von %s", path)
+    return default
+
+def save_json_safe(path, data):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        logger.exception("Fehler beim Schreiben von %s", path)
+
+def load_watches():
+    if not os.path.exists(DATA_FILE):
+        initial = [
+            {"id": "charizard_v_154", "name": "Charizard V #154", "sources": ["ebay", "cardmarket", "mercari", "zenmarket"], "query_terms": ["Charizard V 154", "リザードン V 154"], "limit_eur": None},
+            {"id": "charizard_ex_234", "name": "Charizard EX #234", "sources": ["ebay", "cardmarket", "mercari", "zenmarket"], "query_terms": ["Charizard EX 234", "リザードン EX 234"], "limit_eur": None},
+            {"id": "charizard_ex_199", "name": "Charizard EX #199", "sources": ["ebay", "cardmarket", "mercari", "zenmarket"], "query_terms": ["Charizard EX 199", "リザードン EX 199"], "limit_eur": None},
+            {"id": "pikachu_greyhat_85", "name": "Pikachu (white/grey hat) Promo #85", "sources": ["ebay", "cardmarket", "mercari", "zenmarket"], "query_terms": ["Pikachu grey hat 85 promo", "ピカチュウ 帽子 85 プロモ"], "limit_eur": None},
+            {"id": "mew_ex_53", "name": "Mew EX #53", "sources": ["ebay", "cardmarket", "mercari", "zenmarket"], "query_terms": ["Mew EX 53", "ミュウ EX 53"], "limit_eur": None},
+            {"id": "armored_mewtwo_sm228", "name": "Armored Mewtwo SM228", "sources": ["ebay", "cardmarket", "mercari", "zenmarket"], "query_terms": ["Armored Mewtwo SM228", "アーマードミュウツー SM228"], "limit_eur": None},
+        ]
+        save_watches(initial)
+    return load_json_safe(DATA_FILE, [])
+
+def save_watches(w):
+    save_json_safe(DATA_FILE, w)
+
+def load_seen():
+    return load_json_safe(SEEN_FILE, {})
+
+def save_seen(s):
+    save_json_safe(SEEN_FILE, s)
+
+# ---- exchange rate helper (JPY -> EUR) ----
+EXCHANGE_CACHE = load_json_safe(EXCHANGE_CACHE_FILE, {})
+
+def get_exchange_rate(from_currency="JPY", to_currency="EUR"):
+    """
+    Holt 1 Einheit from_currency in to_currency (z.B. 1 JPY = 0.0068 EUR).
+    Cacht 1 Stunde (config über EXCHANGE_TTL).
+    Verwendet exchangerate.host (kostenlos, kein Key).
+    """
+    key = f"{from_currency}_{to_currency}"
+    now = time.time()
+    cached = EXCHANGE_CACHE.get(key)
+    if cached and (now - cached.get("ts", 0) < EXCHANGE_TTL):
+        return cached["rate"]
+    try:
+        # exchangerate.host simple endpoint
+        resp = requests.get(f"https://api.exchangerate.host/convert?from={from_currency}&to={to_currency}&amount=1", timeout=10)
+        if resp.status_code == 200:
+            j = resp.json()
+            rate = float(j.get("result"))
+            EXCHANGE_CACHE[key] = {"rate": rate, "ts": now}
+            save_json_safe(EXCHANGE_CACHE_FILE, EXCHANGE_CACHE)
+            return rate
+    except Exception:
+        logger.exception("Fehler beim Holen des Wechselkurses")
+    # fallback: wenn nichts geht, return None
+    return None
+
+# ---- helpers: parsing prices ----
+HEADERS = {"User-Agent": "Mozilla/5.0 (PriceAlarmBot/1.0)"}
+
+def parse_price_text(txt):
+    """Versucht, aus einem Text eine Zahl (Euro/JPY) zu extrahieren."""
+    if not txt:
+        return None, None
+    s = txt.replace(",", "").strip()
+    # erkenne Währungen
+    if "¥" in s or "JPY" in s or "円" in s:
+        digits = "".join(ch for ch in s if (ch.isdigit() or ch == "."))
+        try:
+            return float(digits), "JPY"
+        except:
+            return None, "JPY"
+    if "€" in s or "EUR" in s:
+        digits = "".join(ch for ch in s if (ch.isdigit() or ch == "."))
+        try:
+            return float(digits), "EUR"
+        except:
+            return None, "EUR"
+    # fallback try float
+    digits = "".join(ch for ch in s if (ch.isdigit() or ch in "."))
+    try:
+        return float(digits), None
+    except:
+        return None, None
+
+# ---- eBay search ----
+def get_price_ebay_search(query, max_results=5):
+    q = quote_plus(query)
+    url = f"https://www.ebay.de/sch/i.html?_nkw={q}"
+    r = requests.get(url, headers=HEADERS, timeout=15)
+    if r.status_code != 200:
+        return []
+    soup = BeautifulSoup(r.text, "html.parser")
+    items = []
+    for item in soup.select(".s-item")[:max_results]:
+        price_tag = item.select_one(".s-item__price")
+        link_tag = item.select_one(".s-item__link")
+        if not price_tag or not link_tag:
+            continue
+        price_text = price_tag.get_text(strip=True)
+        price, currency = parse_price_text(price_text)
+        items.append({"price": price, "currency": currency, "url": link_tag["href"], "title": item.select_one(".s-item__title").get_text(strip=True) if item.select_one(".s-item__title") else link_tag.get_text(strip=True)})
+    return items
+
+# ---- Mercari.jp search (simple) ----
+def get_price_mercari_search(query, max_results=5):
+    q = quote_plus(query)
+    url = f"https://jp.mercari.com/search?keyword={q}"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        if r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        items = []
+        # Mercari ist JS-lastig — wir versuchen dennoch einfache sections/links
+        cards = soup.select("section a")[:max_results]
+        for card in cards:
+            text = card.get_text(separator=" ", strip=True)
+            price, currency = parse_price_text(text)
+            link = card.get("href")
+            if link and not link.startswith("http"):
+                link = "https://jp.mercari.com" + link
+            items.append({"price": price, "currency": currency or "JPY", "url": link, "title": text})
+        return items
+    except Exception:
+        logger.exception("Mercari search failed")
+        return []
+
+# ---- ZenMarket search (public frontend parse) ----
+def get_price_zenmarket_search(query, max_results=5):
+    q = quote_plus(query)
+    url = f"https://zenmarket.jp/en/keywords/{q}"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        if r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        items = []
+        for a in soup.select(".product-list .product-item")[:max_results]:
+            title = a.get_text(separator=" ", strip=True)
+            price_tag = a.select_one(".product-price")
+            price, currency = parse_price_text(price_tag.get_text() if price_tag else title)
+            link = a.select_one("a")
+            href = link["href"] if link else None
+            if href and not href.startswith("http"):
+                href = "https://zenmarket.jp" + href
+            items.append({"price": price, "currency": currency or "JPY", "url": href, "title": title})
+        return items
+    except Exception:
+        logger.exception("ZenMarket search failed")
+        return []
+
+# ---- Cardmarket API search (OAuth1) ----
+def get_price_cardmarket_search(query, max_results=5):
+    """Sucht Cardmarket via API (falls konfiguriert) und gibt priceGuide LOW (EUR) zurück."""
+    if not (CM_APP_TOKEN and CM_APP_SECRET and CM_ACCESS_TOKEN and CM_ACCESS_SECRET):
+        return []
+    try:
+        base = "https://api.cardmarket.com/ws/v2.0/output.json/products"
+        params = {"search": query}
+        oauth = OAuth1Session(CM_APP_TOKEN,
+                              client_secret=CM_APP_SECRET,
+                              resource_owner_key=CM_ACCESS_TOKEN,
+                              resource_owner_secret=CM_ACCESS_SECRET)
+        r = oauth.get(base, params=params, timeout=15)
+        if r.status_code != 200:
+            logger.warning("Cardmarket API returned status %s", r.status_code)
+            return []
+        data = r.json()
+        results = []
+        if isinstance(data, list):
+            for p in data[:max_results]:
+                price = None
+                try:
+                    pg = p.get("priceGuide") or p.get("product", {}).get("priceGuide")
+                    if pg:
+                        price = float(pg.get("LOW") or pg.get("avg"))
+                except:
+                    price = None
+                # cardmarket returns URLs often as 'en' or 'url'
+                url = p.get("en") or p.get("enUrl") or p.get("url")
+                title = p.get("en") or p.get("name") or p.get("enName")
+                results.append({"price": price, "currency": "EUR", "url": url, "title": title})
+        return results
+    except Exception:
+        logger.exception("Cardmarket search failed")
+        return []
+
+# ---- Duplicate suppression ----
+def seen_is_new(url_or_id):
+    seen = load_seen()
+    now_ts = int(time.time())
+    # clean expired entries
+    ttl = SEEN_TTL_HOURS * 3600
+    changed = False
+    for k, v in list(seen.items()):
+        if now_ts - v.get("ts", 0) > ttl:
+            del seen[k]
+            changed = True
+    if changed:
+        save_seen(seen)
+    key = url_or_id
+    if key in seen:
+        return False
+    # mark as seen
+    seen[key] = {"ts": now_ts}
+    save_seen(seen)
+    return True
+
+# ---- core checking logic ----
+def convert_to_eur(price, currency):
+    """Konvertiert price (Zahl) von currency nach EUR falls möglich.
+       Rückgabe: (converted_price_or_None, used_rate_or_None)"""
+    if price is None:
+        return None, None
+    if currency == "EUR":
+        return price, 1.0
+    if currency == "JPY" or currency == "¥" or currency == "JPY":
+        rate = get_exchange_rate("JPY", "EUR")
+        if rate:
+            return round(price * rate, 2), rate
+        else:
+            return None, None
+    # falls keine Währung erkannt: gebe None zurück
+    return None, None
+
+async def check_prices_and_alert(bot):
+    watches = load_watches()
+    channel = None
+    if ALERT_CHANNEL_ID:
+        channel = bot.get_channel(ALERT_CHANNEL_ID)
+    for item in watches:
+        name = item["name"]
+        limit_eur = item.get("limit_eur")  # user sets limits always in EUR for simplicity
+        found = []
+        for src in item["sources"]:
+            try:
+                q = item["query_terms"][0]
+                if src == "ebay":
+                    res = get_price_ebay_search(q, max_results=4)
+                elif src == "cardmarket":
+                    res = get_price_cardmarket_search(q, max_results=3)
+                elif src == "mercari":
+                    res = get_price_mercari_search(q, max_results=4)
+                elif src == "zenmarket":
+                    res = get_price_zenmarket_search(q, max_results=4)
+                else:
+                    res = []
+                for r in res:
+                    r["source"] = src
+                    found.append(r)
+            except Exception:
+                logger.exception("Fehler bei source %s", src)
+        # sortiere nach konvertiertem EUR Preis (sofern konvertierbar), sonst nach rohem Preis
+        enriched = []
+        for f in found:
+            p = f.get("price")
+            cur = f.get("currency")
+            conv, rate = convert_to_eur(p, cur)
+            f["price_eur"] = conv
+            f["exchange_rate_used"] = rate
+            enriched.append(f)
+        # Priorisiere Einträge mit price_eur not None, sonst mit price not None
+        enriched_sorted = sorted(enriched, key=lambda x: (x["price_eur"] is None, x["price_eur"] if x["price_eur"] is not None else (x["price"] or 1e12)))
+        if not enriched_sorted:
+            logger.info("Keine Preise gefunden für %s", name)
+            continue
+        best = enriched_sorted[0]
+        logger.info("Best for %s -> raw %s %s | eur %s", name, best.get("price"), best.get("currency"), best.get("price_eur"))
+        # Wenn Limit gesetzt, checke gegen EUR-limit (falls Preis in EUR konvertierbar)
+        if limit_eur is not None:
+            # Wenn best has price_eur use that, else try to skip alert because can't compare reliably
+            if best.get("price_eur") is None:
+                logger.info("Preis für %s nicht in EUR konvertierbar; überspringe Alarm-Vergleich.", name)
+            else:
+                if best["price_eur"] <= limit_eur:
+                    # duplicate suppression key: benutze URL oder (source+title)
+                    key = best.get("url") or f"{best.get('source')}::{best.get('title')}"
+                    if seen_is_new(key):
+                        msg = (f"🔥 **Preisalarm:** {name}\n"
+                               f"Quelle: {best['source']}\n"
+                               f"Originalpreis: {best.get('price')} {best.get('currency')}\n"
+                               f"Konvertiert: {best.get('price_eur')} EUR (Rate: {best.get('exchange_rate_used')})\n"
+                               f"Titel: {best.get('title')}\n"
+                               f"Link: {best.get('url')}\n"
+                               f"Gefunden: {datetime.utcnow().isoformat()} UTC")
+                        if channel:
+                            await channel.send(msg)
+                        else:
+                            logger.info("ALARM (no channel): %s", msg)
+                    else:
+                        logger.info("Duplicate Alarm unterdrückt für %s (%s)", name, key)
+        # update last_seen
+        item.setdefault("last_seen", {})
+        item["last_seen"]["price"] = best.get("price")
+        item["last_seen"]["currency"] = best.get("currency")
+        item["last_seen"]["price_eur"] = best.get("price_eur")
+        item["last_seen"]["source"] = best.get("source")
+    save_watches(watches)
+
+# ---- Discord bot + commands (slash) ----
+intents = Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+@bot.event
+async def on_ready():
+    logger.info(f"Bot ready: {bot.user} (id: {bot.user.id})")
+    if GUILD_ID:
+        try:
+            guild = bot.get_guild(GUILD_ID)
+            await tree.sync(guild=guild)
+            logger.info("Synced commands to guild %s", GUILD_ID)
+        except Exception:
+            logger.exception("Command sync failed")
+    else:
+        try:
+            await tree.sync()
+            logger.info("Synced global commands")
+        except Exception:
+            logger.exception("Global command sync failed")
+    price_loop.start()
+
+tree = app_commands.CommandTree(bot)
+
+@tree.command(name="list_watches", description="Zeigt alle aktuellen Watches")
+async def list_watches(interaction):
+    watches = load_watches()
+    lines = []
+    for w in watches:
+        lines.append(f"{w['id']}: {w['name']} | limit_eur: {w.get('limit_eur')} | last: {w.get('last_seen',{})}")
+    await interaction.response.send_message("\n".join(lines) or "Keine Watches.", ephemeral=True)
+
+@tree.command(name="add_watch", description="Fügt eine Karte zur Watchlist hinzu")
+@app_commands.describe(cardname="Kartennamen", limit_eur="Alarm bei Preis <= (in EUR)")
+async def add_watch(interaction, cardname: str, limit_eur: float = None):
+    watches = load_watches()
+    wid = cardname.lower().replace(" ", "_")
+    entry = {"id": wid, "name": cardname, "sources": ["ebay","cardmarket","mercari","zenmarket"], "query_terms":[cardname], "limit_eur": limit_eur}
+    watches.append(entry)
+    save_watches(watches)
+    await interaction.response.send_message(f"WATCH hinzugefügt: {cardname} (limit_eur={limit_eur})", ephemeral=True)
+
+@
